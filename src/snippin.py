@@ -3,17 +3,18 @@ from __future__ import annotations
 import json
 import re
 import time
+import tkinter as tk
 from datetime import datetime, timezone
 from pathlib import Path
-import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import messagebox, ttk
 
 try:
+    import os
+
     import keyboard
     import pyperclip
     import win32gui
     import win32process
-    import os
 except ImportError as exc:
     raise SystemExit(
         "Faltan dependencias. Ejecuta: pip install -r requerimientos.txt\n"
@@ -51,7 +52,7 @@ MODIFIER_NAMES = {"ctrl": "ctrl", "alt": "alt", "shift": "shift", "win": "window
 
 def utc_now() -> str:
     return (
-        datetime.now(timezone.utc)
+        datetime.now(timezone.utc)  # noqa: UP017
         .isoformat(timespec="milliseconds")
         .replace("+00:00", "Z")
     )
@@ -59,11 +60,11 @@ def utc_now() -> str:
 
 def parse_date(value: str | None) -> datetime:
     if not value:
-        return datetime.min.replace(tzinfo=timezone.utc)
+        return datetime.min.replace(tzinfo=timezone.utc)  # noqa: UP017
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))  # noqa: FURB162
     except (ValueError, TypeError):
-        return datetime.min.replace(tzinfo=timezone.utc)
+        return datetime.min.replace(tzinfo=timezone.utc)  # noqa: UP017
 
 
 class SnippinApp:
@@ -87,7 +88,7 @@ class SnippinApp:
             try:
                 data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
-                    raise ValueError("Configuración inválida")
+                    raise ValueError("Configuración inválida")  # noqa: TRY004
                 data.setdefault("trigger_key", 9)
                 data.setdefault("trigger_key_name", "TAB")
                 data.setdefault("trigger_modifiers", 0)
@@ -118,7 +119,7 @@ class SnippinApp:
     def build_ui(self) -> None:
         self.root.title("Snippin")
         self.root.geometry("1180x720")
-        self.root.minsize(960, 600)
+        self.root.minsize(850, 520)
         self.root.configure(bg=BG)
 
         style = ttk.Style()
@@ -288,6 +289,7 @@ class SnippinApp:
         )
         self.listbox.pack(fill="both", expand=True, padx=3)
         self.listbox.bind("<<ListboxSelect>>", self.select_snippet)
+        self.listbox.bind("<ButtonRelease-1>", self.select_snippet_from_click, add="+")
 
         # Editor
         right = tk.Frame(
@@ -317,8 +319,29 @@ class SnippinApp:
             font=("Segoe UI", 9),
         ).pack(anchor="w", pady=(4, 0))
 
+        # La barra de acciones se reserva antes del área expansible.
+        # Así los botones permanecen visibles incluso en ventanas pequeñas.
+        actions = tk.Frame(right, bg=PANEL)
+        actions.pack(side="bottom", fill="x", padx=25, pady=(3, 18))
+
+        self.make_button(
+            actions,
+            "Guardar cambios",
+            self.save_snippet,
+            color=PURPLE_DARK,
+        ).pack(side="left", padx=(0, 9))
+
+        self.delete_button = self.make_button(
+            actions,
+            "Eliminar",
+            self.delete_snippet,
+            color=RED_DARK,
+        )
+        self.delete_button.pack(side="left")
+        self.delete_button.pack_forget()
+
         editor_body = tk.Frame(right, bg=PANEL)
-        editor_body.pack(fill="both", expand=True, padx=25, pady=(0, 12))
+        editor_body.pack(fill="both", expand=True, padx=25, pady=(0, 8))
 
         tk.Label(
             editor_body,
@@ -376,23 +399,6 @@ class SnippinApp:
         )
         self.value_text.pack(fill="both", expand=True)
 
-        actions = tk.Frame(right, bg=PANEL)
-        actions.pack(fill="x", padx=25, pady=(3, 22))
-        self.make_button(
-            actions,
-            "Guardar cambios",
-            self.save_snippet,
-            color=PURPLE_DARK,
-        ).pack(side="left", padx=(0, 9))
-        self.delete_button = self.make_button(
-            actions,
-            "Eliminar",
-            self.delete_snippet,
-            color=RED_DARK,
-        )
-        self.delete_button.pack(side="left")
-        self.delete_button.pack_forget()
-
         footer = tk.Label(
             shell,
             text="  ●  Snippin está activo     ·     Al escribir un espacio, Enter o Tab se reinicia la captura del texto anterior.",
@@ -441,16 +447,20 @@ class SnippinApp:
     def refresh_list(self) -> None:
         if not hasattr(self, "listbox"):
             return
+
         selected = self.editing_key
         query = self.search_var.get().strip().casefold()
         commands = self.config["commands"]
+
         keys = [
             key
             for key, value in commands.items()
             if query in key.casefold() or query in value.casefold()
         ]
+
         dates = self.config["snippet_dates"]
         sort_mode = self.sort_var.get()
+
         if sort_mode == "Nombre (Z-A)":
             keys.sort(key=str.casefold, reverse=True)
         elif sort_mode == "Recién creado":
@@ -467,28 +477,77 @@ class SnippinApp:
             )
         else:
             keys.sort(key=str.casefold)
-        self.refreshing = True
-        self.listbox.delete(0, "end")
-        for key in keys:
-            self.listbox.insert("end", key)
-        if selected in keys:
-            index = keys.index(selected)
-            self.listbox.selection_set(index)
-            self.listbox.activate(index)
-        self.refreshing = False
 
-    def select_snippet(self, _event=None) -> None:
-        if self.refreshing or not self.listbox.curselection():
+        # Reconstruir la lista limpiando cualquier selección anterior.
+        self.refreshing = True
+        try:
+            self.listbox.delete(0, "end")
+            self.listbox.selection_clear(0, "end")
+
+            for key in keys:
+                self.listbox.insert("end", key)
+
+            # Restaurar únicamente la selección correspondiente al editor.
+            if selected is not None and selected in keys:
+                index = keys.index(selected)
+                self.listbox.selection_set(index)
+                self.listbox.activate(index)
+                self.listbox.see(index)
+        finally:
+            self.refreshing = False
+
+    def select_snippet_from_click(self, event: tk.Event) -> None:
+        """Sincroniza la selección usando la fila pulsada por el usuario."""
+        if self.refreshing:
             return
-        key = str(self.listbox.get(self.listbox.curselection()[0]))
+
+        index = self.listbox.nearest(event.y)
+        bounds = self.listbox.bbox(index)
+
+        # Ignorar clics en el espacio vacío debajo del último snippet.
+        if bounds is None:
+            return
+
+        row_top = bounds[1]
+        row_height = bounds[3]
+        if not row_top <= event.y < row_top + row_height:
+            return
+
+        self.listbox.selection_clear(0, "end")
+        self.listbox.selection_set(index)
+        self.listbox.activate(index)
+        self.select_snippet()
+
+    def select_snippet(self, _event: tk.Event | None = None) -> None:
+        if self.refreshing:
+            return
+
+        selection = self.listbox.curselection()
+        if not selection:
+            return
+
+        # Mantener exactamente una fila seleccionada.
+        index = selection[0]
+        self.listbox.selection_clear(0, "end")
+        self.listbox.selection_set(index)
+        self.listbox.activate(index)
+
+        key = str(self.listbox.get(index))
+        if key not in self.config["commands"]:
+            return
+
         self.editing_key = key
+        self.key_entry.configure(state="normal")
         self.key_entry.delete(0, "end")
         self.key_entry.insert(0, key)
         self.key_entry.configure(state="disabled")
+
         self.value_text.delete("1.0", "end")
         self.value_text.insert("1.0", self.config["commands"][key])
         self.title_label.configure(text="Editando Snippet")
-        self.delete_button.pack(side="left")
+
+        if not self.delete_button.winfo_manager():
+            self.delete_button.pack(side="left")
 
     def new_snippet(self) -> None:
         self.editing_key = None
@@ -602,7 +661,7 @@ class SnippinApp:
             if (
                 not modifiers
                 and key.lower() != "tab"
-                and not re.fullmatch(r"F([1-9]|1[0-9]|2[0-4])", key, re.I)
+                and not re.fullmatch(r"F([1-9]|1[0-9]|2[0-4])", key, re.IGNORECASE)
             ):
                 display_var.set("Usa Ctrl/Alt/Shift/Win o TAB/F1-F24")
                 return "break"
@@ -661,7 +720,7 @@ class SnippinApp:
             hwnd = win32gui.GetForegroundWindow()
             _, pid = win32process.GetWindowThreadProcessId(hwnd)
             return pid == os.getpid()
-        except Exception:
+        except Exception:  # noqa: BLE001
             return False
 
     def install_keyboard_hook(self) -> None:
@@ -679,7 +738,7 @@ class SnippinApp:
             self.hotkey_handle = keyboard.add_hotkey(
                 shortcut, self.on_trigger, suppress=True, trigger_on_release=False
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             messagebox.showerror(
                 "Snippin",
                 "No se pudo activar el teclado global.\n"
@@ -735,7 +794,7 @@ class SnippinApp:
             pyperclip.copy(expanded)
             time.sleep(0.05)
             keyboard.send("ctrl+v")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             messagebox.showerror("Snippin", f"No se pudo expandir el texto:\n{exc}")
 
     def close(self) -> None:
@@ -745,7 +804,7 @@ class SnippinApp:
             if self.keyboard_hook is not None:
                 keyboard.unhook(self.keyboard_hook)
             keyboard.unhook_all()
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
         self.root.destroy()
 
